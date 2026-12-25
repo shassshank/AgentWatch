@@ -5,10 +5,16 @@ No API key needed. No external calls.
 """
 from __future__ import annotations
 
+import json
+import sys
 import time
 import uuid
 
 import pytest
+from opentelemetry.sdk.trace import ReadableSpan
+
+import src.tracing.exporter as exporter
+import src.tracing.tracer as tracer_module
 
 from src.tracing.tracer import setup_tracer, agent_span, get_finished_spans, clear_spans
 from src.tracing.span_processor import group_spans_by_run, spans_to_run_record, _calc_cost
@@ -136,3 +142,112 @@ def test_calc_cost_zero_tokens():
 def test_calc_cost_unknown_model():
     cost = _calc_cost("some-unknown-model", input_tokens=1000, output_tokens=1000)
     assert cost > 0  # falls back to default pricing
+
+
+# ── Regressions ───────────────────────────────────────────────────────────────
+def _span(name="n", start=None, end=None, **attrs):
+    return ReadableSpan(name=name, attributes=attrs, start_time=start, end_time=end)
+
+
+def test_run_model_is_the_one_with_most_tokens(monkeypatch):
+    monkeypatch.setenv("AW_MODEL", "gemini-2.5-flash-lite")
+    record = spans_to_run_record([
+        _span("retriever"),
+        _span("a", model="gpt-4o-mini", input_tokens=10),
+        _span("b", model="gpt-4o", input_tokens=1000),
+        _span("c", input_tokens=1000),
+    ])
+    assert record.model == "gpt-4o"
+    assert [n.model for n in record.nodes] == [None, "gpt-4o-mini", "gpt-4o", None]
+    assert record.nodes[3].cost_usd == pytest.approx(0.0001)  # default model, not gpt-4o
+    assert spans_to_run_record([_span()]).model == "gemini-2.5-flash-lite"
+
+
+def test_duration_is_wall_clock_and_nodes_sorted():
+    ms = 1_000_000
+    child = _span("child", start=1010 * ms, end=1050 * ms, duration_ms=40)
+    parent = _span("parent", start=1000 * ms, end=1100 * ms, duration_ms=100)
+    record = spans_to_run_record([child, parent])
+    assert record.total_duration_ms == pytest.approx(100)
+    assert [(n.span_name, n.start_offset_ms) for n in record.nodes] == [("parent", 0), ("child", 10)]
+    assert record.to_dict()["timestamp"] == "1970-01-01T00:00:01+00:00"
+    assert spans_to_run_record([_span(duration_ms=5), _span(duration_ms=7)]).total_duration_ms == 12
+
+
+def test_missing_run_id_is_orphan_everywhere():
+    span = _span()
+    [group] = group_spans_by_run([span])
+    assert group == spans_to_run_record([span]).run_id == "orphan"
+
+
+def test_to_dict_node_fields_are_json_safe():
+    with agent_span("outer", agent_name="A", attributes={"tags": ["x", "y"], "nan": float("nan")}):
+        with agent_span("inner", agent_name="B"):
+            pass
+    outer, inner = spans_to_run_record(get_finished_spans()).to_dict()["nodes"]
+    json.dumps(outer, allow_nan=False)
+    assert outer["attributes"]["tags"] == ["x", "y"]
+    assert outer["parent_span_id"] is None and inner["parent_span_id"] == outer["span_id"]
+
+
+@pytest.mark.parametrize("name,base", [
+    ("models/gemini-2.5-flash", "gemini-2.5-flash"),
+    ("gemini-2.5-flash-lite-001", "gemini-2.5-flash-lite"),
+    ("gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+])
+def test_model_names_normalised_for_pricing(name, base):
+    assert _calc_cost(name, 1000, 1000) == _calc_cost(base, 1000, 1000)
+
+
+@pytest.mark.parametrize("raw", ["[1]", "nope", "3", '{"gpt-4o": 5}', '{"x": {"input": 1}}',
+                                 '{"default": {"input": "a"}}'])
+def test_malformed_pricing_ignored(monkeypatch, raw):
+    monkeypatch.setenv("AW_PRICING_JSON", raw)
+    assert _calc_cost("gpt-4o", 1000, 0) == pytest.approx(0.0025)
+    assert _calc_cost("x", 1000, 0) == pytest.approx(0.001)
+
+
+def test_exception_recorded_once():
+    with pytest.raises(ValueError):
+        with agent_span("e", agent_name="E"):
+            raise ValueError("boom")
+    assert [e.name for e in get_finished_spans()[0].events] == ["exception"]
+
+
+def test_nested_spans_inherit_run_id_and_siblings_do_not():
+    with agent_span("outer", agent_name="A"):
+        with agent_span("inner", agent_name="B"):
+            pass
+    with agent_span("other", agent_name="C"):
+        pass
+    inner, outer, other = [s.attributes["run.id"] for s in get_finished_spans()]
+    assert inner == outer != other
+
+
+def test_setup_tracer_twice_captures_once():
+    setup_tracer("one")
+    setup_tracer("two")
+    with agent_span("n", agent_name="A"):
+        pass
+    assert len(get_finished_spans()) == 1
+
+
+def test_otlp_missing_package_warns(monkeypatch, caplog):
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.http.trace_exporter", None)
+    assert tracer_module._otlp_processor() is None
+    assert "not installed" in caplog.text
+
+
+def test_export_failure_keeps_other_runs_and_unexported_spans(monkeypatch):
+    def fake_post(path, payload, base=None):
+        with agent_span("late", agent_name="L", run_id="late"):
+            pass
+        return payload["run_id"] == "good"
+
+    monkeypatch.setattr(exporter, "post_json", fake_post)
+    for run_id in ("bad/id", "good", "local"):
+        with agent_span("n", agent_name="A", run_id=run_id):
+            pass
+    assert exporter.export_runs() == {"sent": ["good"], "saved_locally": ["local"], "failed": ["bad/id"]}
+    assert {s.attributes["run.id"] for s in get_finished_spans()} == {"bad/id", "late"}
