@@ -4,10 +4,13 @@ services:
       context: .
       dockerfile: Dockerfile.api
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"  # localhost only; set AW_API_KEY before exposing it
     environment:
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
       - AW_MODEL=${AW_MODEL:-gemini-2.5-flash}
+      - AW_JUDGE_MODEL=${AW_JUDGE_MODEL:-}
+      - AW_PRICING_JSON=${AW_PRICING_JSON:-}
+      - AW_API_KEY=${AW_API_KEY:-}
       - AW_DATA_DIR=/data
     volumes:
       - ./data:/data
@@ -23,10 +26,10 @@ services:
       context: .
       dockerfile: Dockerfile.dashboard
     ports:
-      - "8501:8501"
+      - "127.0.0.1:8501:8501"
     environment:
       - AW_API_BASE=http://api:8000
-      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - AW_API_KEY=${AW_API_KEY:-}
     depends_on:
       api:
         condition: service_healthy

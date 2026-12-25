@@ -7,6 +7,7 @@ so tests and long-running processes pick up changes without a reload.
   AW_DATA_DIR      root data folder; runs live in <root>/runs, evals in <root>/evals
   AW_MODEL         default Gemini model for agents and cost estimates
   AW_API_BASE      where clients send runs and evals
+  AW_API_KEY       optional key that clients send as X-API-Key
   AW_CORS_ORIGINS  comma-separated browser origins allowed to call the API
 """
 from __future__ import annotations
@@ -38,6 +39,10 @@ def default_model() -> str:
 
 def api_base() -> str:
     return (os.environ.get("AW_API_BASE") or "http://localhost:8000").rstrip("/")
+
+
+def api_key() -> str | None:
+    return (os.environ.get("AW_API_KEY") or "").strip() or None
 
 
 def cors_origins() -> list[str]:

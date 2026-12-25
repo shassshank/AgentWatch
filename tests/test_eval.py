@@ -1,26 +1,33 @@
 """Judge parsing + eval harness. The LLM judge is stubbed, so no API key is needed."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.eval.harness import load_eval_run, load_eval_runs, run_eval, save_eval_run
-from src.eval.judge import JudgeResult, parse_judge_output, response_text
+from src.eval.judge import SCORE_KEYS, JudgeResult, parse_judge_output, response_text
+
+
+def _reply(**overrides):
+    base = dict.fromkeys(SCORE_KEYS, 5)
+    return json.dumps({**base, **overrides})
 
 
 def test_parse_plain_json():
-    r = parse_judge_output('{"faithfulness": 8, "overall": 7, "hallucinated_claims": []}')
+    r = parse_judge_output(_reply(faithfulness=8, overall=7, hallucinated_claims=[]))
     assert r.faithfulness == 8 and r.overall == 7 and r.error is None
 
 
 def test_parse_fenced_json_with_prose():
-    raw = 'Here is my evaluation:\n```json\n{"faithfulness": 6, "hallucination_score": 2}\n```\nThanks!'
+    raw = f"Here is my evaluation:\n```json\n{_reply(faithfulness=6, hallucination_score=2)}\n```\nThanks!"
     r = parse_judge_output(raw)
     assert r.faithfulness == 6 and r.hallucination_score == 2
 
 
 def test_parse_clamps_out_of_range_scores():
-    r = parse_judge_output('{"faithfulness": 14, "overall": -3, "context_recall": "n/a"}')
-    assert (r.faithfulness, r.overall, r.context_recall) == (10.0, 0.0, 0.0)
+    r = parse_judge_output(_reply(faithfulness=14, overall=-3))
+    assert (r.faithfulness, r.overall) == (10.0, 0.0)
 
 
 def test_parse_without_json_raises():

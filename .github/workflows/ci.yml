@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: pip install -r requirements.txt pytest-cov
+      - run: pytest tests/ --cov=src --cov-report=term-missing --cov-fail-under=85
+      - name: Offline examples (no API key)
+        env:
+          AW_DATA_DIR: ${{ runner.temp }}/aw
+        run: |
+          python examples/hello_trace.py
+          python examples/self_correcting_rag.py
+      - name: Offline eval regression gate
+        env:
+          AW_DATA_DIR: ${{ runner.temp }}/aw
+        run: |
+          python examples/run_eval.py --offline --variant strict --dataset evals/datasets/compliance_qa.jsonl --out "$RUNNER_TEMP/candidate.json"
+          python -m src.eval.gate evals/baselines/offline.json "$RUNNER_TEMP/candidate.json"

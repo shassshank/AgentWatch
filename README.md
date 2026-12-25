@@ -5,11 +5,10 @@
 **Observability and RAG evaluation for LangGraph agents.**
 See what every agent step costs, how long it takes and what it called, then grade the answers with an LLM judge.
 
-<!-- [TODO] Add a CI workflow (e.g. .github/workflows/ci.yml running pytest), then replace the static Tests badge with:
-[![Build](https://github.com/shassshank/AgentWatch/actions/workflows/ci.yml/badge.svg)](https://github.com/shassshank/AgentWatch/actions/workflows/ci.yml) -->
-[![Tests](https://img.shields.io/badge/tests-38%20passing-brightgreen?style=flat)](#running-tests)
-[![Coverage](https://img.shields.io/badge/coverage-90%25-brightgreen?style=flat)](#running-tests)
-[![Version](https://img.shields.io/badge/version-1.1.0-blue?style=flat)](#)
+[![CI](https://github.com/shassshank/AgentWatch/actions/workflows/ci.yml/badge.svg)](https://github.com/shassshank/AgentWatch/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/tests-108%20passing-brightgreen?style=flat)](#running-tests)
+[![Coverage](https://img.shields.io/badge/coverage-94%25-brightgreen?style=flat)](#running-tests)
+[![Version](https://img.shields.io/badge/version-1.2.0-blue?style=flat)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg?style=flat)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat&logo=python&logoColor=white)](https://python.org)
 
@@ -60,6 +59,7 @@ AgentWatch wraps each LangGraph node in an OpenTelemetry span, turns the spans i
 | ⚖️ **LLM-as-judge scoring**<br>Faithfulness, answer relevance, context recall, hallucination and overall, each 0 to 10, at temperature 0. | 🚨 **Hallucination monitor**<br>Lists answers with a hallucination score above 5, together with the specific claims the judge flagged. |
 | 🧪 **Experiment comparison**<br>Run the same test set with different prompts or retrieval strategies and compare the averages in one chart. | 📦 **Small footprint**<br>Plain JSON files on disk, no database. Agents export runs with the standard library only. |
 | 🔁 **Works across processes**<br>`export_runs()` sends runs from your agent's process to the API, and saves them locally if the API is down. | 🐳 **Docker ready**<br>`docker compose up` starts the API and dashboard with a shared data volume and a health check. |
+| 🩺 **Run diagnosis**<br>Rules flag failed nodes, tool and agent loops, cost and latency hotspots, context bloat and outliers against past runs. | 🚦 **Regression gate**<br>Compare two eval runs in the dashboard or in CI; the command exits with 1 when scores drop. |
 
 ## Architecture
 
@@ -93,25 +93,38 @@ AgentWatch/
 ├── data/                     # Created at runtime (AW_DATA_DIR)
 │   ├── runs/                 # One JSON file per traced run + _manifest.json
 │   └── evals/                # One JSON file per eval run
+├── evals/
+│   ├── datasets/             # JSONL test sets
+│   └── baselines/            # Eval result the CI gate compares against
 ├── examples/
 │   ├── hello_trace.py        # Sample trace, no API key needed
 │   ├── example_agent.py      # 3-node LangGraph agent with tracing
+│   ├── self_correcting_rag.py # Retry-or-abstain RAG agent, runs offline
 │   └── run_eval.py           # Compares two prompt variants with the judge
 ├── src/
 │   ├── config.py             # Env settings: data dir, model, API base, CORS
 │   ├── client.py             # Stdlib JSON client for the API
+│   ├── stats.py              # Totals, error rate, latency percentiles
+│   ├── agents/
+│   │   ├── diagnoser.py      # diagnose_run(): health rules, optional LLM summary
+│   │   └── self_correcting_rag.py # Retriever, generator, critic, rewriter graph
 │   ├── tracing/
 │   │   ├── tracer.py         # OTel setup and agent_span()
 │   │   ├── span_processor.py # Spans to RunRecord, cost calculation
-│   │   └── exporter.py       # export_runs(): send runs to the API
+│   │   ├── exporter.py       # export_runs(): send runs to the API
+│   │   └── instrument.py     # @traced decorator and LangChain callback
 │   ├── eval/
 │   │   ├── judge.py          # LLM-as-judge scoring
-│   │   └── harness.py        # run_eval() and EvalRun storage
+│   │   ├── harness.py        # run_eval() and EvalRun storage
+│   │   ├── metrics.py        # Deterministic metrics, no LLM
+│   │   ├── dataset.py        # JSONL/JSON test set loader
+│   │   ├── compare.py        # Baseline vs candidate comparison
+│   │   └── gate.py           # Command-line regression gate
 │   ├── storage/
 │   │   └── run_store.py      # JSON run store with manifest index
 │   └── api/
 │       └── main.py           # FastAPI app
-├── tests/                    # 38 tests, no API key needed
+├── tests/                    # 108 tests, no API key needed
 ├── run.py                    # Starts the API and dashboard together
 ├── docker-compose.yml
 ├── Dockerfile.api
@@ -201,6 +214,34 @@ export_runs()   # POST /runs, or save to AW_DATA_DIR if the API is unreachable
 | DAG edges | `state_transition` events |
 | Errors | span status and exception, set automatically when the block raises |
 
+### Trace with less code
+
+`@traced` wraps a node in a span and reads `run_id` from its state. `AgentWatchCallback` records the model, tokens and tool calls from LangChain, so you don't set those attributes by hand.
+
+```python
+from src.tracing.instrument import AgentWatchCallback, traced
+
+@traced(agent_name="GeneratorAgent")
+def generator_node(state):
+    response = llm.invoke(messages, config={"callbacks": [AgentWatchCallback()]})
+    return {"answer": response.content}
+```
+
+### Diagnose a run
+
+The dashboard shows a diagnosis under each run. The same check is available from code and from `GET /runs/{run_id}/diagnosis`:
+
+```python
+from src.agents.diagnoser import diagnose_run
+
+diagnose_run(run)                 # rules only, no LLM call
+diagnose_run(run, use_llm=True)   # Gemini rewrites the summary; findings and health stay rule-based
+```
+
+### Try the self-correcting RAG agent
+
+`python examples/self_correcting_rag.py` runs a LangGraph agent whose critic sends weak answers back for a query rewrite, then abstains if it still has no grounded answer. It needs no API key. Add `--live` to use Gemini.
+
 ### Evaluate a RAG pipeline
 
 ```python
@@ -221,7 +262,16 @@ print(eval_run.avg_overall, eval_run.hallucination_rate)
 post_json("/evals", eval_run.to_dict())   # shows up in the dashboard
 ```
 
-`examples/run_eval.py` is a complete, runnable version of this.
+`examples/run_eval.py` is a complete, runnable version of this. Each sample also gets deterministic metrics (token F1 against `expected`, context grounding, citation validity, refusal). These compare words, not meaning, so treat them as a cheap first check beside the judge.
+
+### Catch regressions
+
+```bash
+python examples/run_eval.py --offline --variant strict --dataset evals/datasets/compliance_qa.jsonl --out candidate.json
+python -m src.eval.gate evals/baselines/offline.json candidate.json   # exit 1 on regression
+```
+
+`--offline` swaps Gemini for an extractive answerer and a word-overlap scorer. CI uses it to check that the eval pipeline itself still behaves. It says nothing about the quality of a real model; for that, save a judged run as your baseline and compare against it.
 
 ## Configuration
 
@@ -233,6 +283,9 @@ Set these in `.env` (see `.env.example`).
 | `AW_MODEL` | `gemini-2.5-flash` | Model for the examples and for cost estimates |
 | `AW_JUDGE_MODEL` | value of `AW_MODEL` | Model used by the judge |
 | `AW_PRICING_JSON` | built-in table | Override prices, e.g. `{"my-model": {"input": 0.0003, "output": 0.0025}}` (USD per 1k tokens) |
+| `AW_JUDGE_MAX_CONTEXT` | `20000` | Context characters sent to the judge before truncation |
+| `AW_API_KEY` | none | When set, the API requires it in `X-API-Key`; agents and the dashboard send it |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | none | Also send spans to an OTLP/HTTP collector (install `opentelemetry-exporter-otlp-proto-http`) |
 | `AW_DATA_DIR` | `data` | Root folder; runs go to `runs/`, evals to `evals/` |
 | `AW_API_BASE` | `http://localhost:8000` | Where agents and the dashboard reach the API |
 | `AW_CORS_ORIGINS` | `http://localhost:8501` | Comma-separated browser origins allowed to call the API |
@@ -251,13 +304,19 @@ Interactive docs are at `http://localhost:8000/docs` while the API is running.
 | `POST` | `/runs` | Store a run record (used by `export_runs()`) |
 | `GET` | `/runs/{run_id}` | Full run with per-node breakdown |
 | `DELETE` | `/runs/{run_id}` | Delete a run |
+| `GET` | `/runs/{run_id}/diagnosis` | Health, findings and suggestions for one run |
+| `GET` | `/stats` | Totals, error rate, p50/p95 latency, cost by model and day |
 | `POST` | `/runs/flush` | Save spans captured inside the API process itself |
 | `GET` | `/evals` | Eval run summaries, newest first |
 | `POST` | `/evals` | Store an eval run (used by `examples/run_eval.py`) |
 | `GET` | `/evals/{run_id}` | One eval run with per-sample scores |
+| `DELETE` | `/evals/{run_id}` | Delete an eval run |
+| `GET` | `/evals/compare?baseline=ID&candidate=ID` | Metric deltas, regressed samples and a pass/fail verdict |
 | `POST` | `/eval/score` | Score a single question, context and answer |
 
 Run IDs may contain letters, digits, `-`, `_` and `.`, up to 128 characters. Other IDs get a `400`.
+
+Docker Compose publishes both ports on `127.0.0.1` only. The API has no authentication unless you set `AW_API_KEY`, so set it before exposing the API to a network. The dashboard has no login of its own.
 
 Example scoring request:
 
